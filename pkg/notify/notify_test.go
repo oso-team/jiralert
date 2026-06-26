@@ -41,6 +41,14 @@ type fakeJira struct {
 	keysByQuery map[string][]string
 
 	transitionsByID map[string]jira.Transition
+	transitionCalls []transitionCall
+}
+
+type transitionCall struct {
+	ticketID     string
+	transitionID string
+	fields       map[string]interface{}
+	withPayload  bool
 }
 
 func newTestFakeJira() *fakeJira {
@@ -152,6 +160,39 @@ func (f *fakeJira) AddComment(issueID string, comment *jira.Comment) (*jira.Comm
 }
 
 func (f *fakeJira) DoTransition(ticketID, transitionID string) (*jira.Response, error) {
+	return f.doTransition(ticketID, transitionID, nil, false)
+}
+
+func (f *fakeJira) DoTransitionWithPayload(ticketID, payload interface{}) (*jira.Response, error) {
+	ticketIDString, ok := ticketID.(string)
+	if !ok {
+		return nil, fmt.Errorf("unexpected ticket id type %T", ticketID)
+	}
+
+	payloadMap, ok := payload.(map[string]interface{})
+	if !ok {
+		return nil, fmt.Errorf("unexpected transition payload type %T", payload)
+	}
+
+	transitionMap, ok := payloadMap["transition"].(map[string]interface{})
+	if !ok {
+		return nil, fmt.Errorf("transition payload missing transition")
+	}
+
+	transitionID, ok := transitionMap["id"].(string)
+	if !ok {
+		return nil, fmt.Errorf("transition payload missing transition id")
+	}
+
+	fields, ok := payloadMap["fields"].(map[string]interface{})
+	if !ok {
+		return nil, fmt.Errorf("transition payload missing fields")
+	}
+
+	return f.doTransition(ticketIDString, transitionID, fields, true)
+}
+
+func (f *fakeJira) doTransition(ticketID, transitionID string, fields map[string]interface{}, withPayload bool) (*jira.Response, error) {
 	issue, ok := f.issuesByKey[ticketID]
 	if !ok {
 		return nil, fmt.Errorf("no such issue %s", ticketID)
@@ -163,8 +204,19 @@ func (f *fakeJira) DoTransition(ticketID, transitionID string) (*jira.Response, 
 	}
 
 	issue.Fields.Status.StatusCategory.Key = tr.Name
+	if resolution, ok := fields["resolution"].(map[string]interface{}); ok {
+		if name, ok := resolution["name"].(string); ok {
+			issue.Fields.Resolution = &jira.Resolution{Name: name}
+		}
+	}
 
 	f.issuesByKey[issue.Key] = issue
+	f.transitionCalls = append(f.transitionCalls, transitionCall{
+		ticketID:     ticketID,
+		transitionID: transitionID,
+		fields:       fields,
+		withPayload:  withPayload,
+	})
 
 	return nil, nil
 }
@@ -229,6 +281,75 @@ func testReceiverConfigAutoResolve() *config.ReceiverConfig {
 		WontFixResolution: "won't-fix",
 		AutoResolve:       &autoResolve,
 	}
+}
+
+func TestAutoResolveTransitionStateOnlyUsesLegacyTransition(t *testing.T) {
+	fakeJira := newTestFakeJira()
+	fakeJira.issuesByKey["1"] = &jira.Issue{
+		ID:  "1",
+		Key: "1",
+		Fields: &jira.IssueFields{
+			Status: &jira.Status{
+				StatusCategory: jira.StatusCategory{Key: "NotDone"},
+			},
+		},
+	}
+
+	receiver := NewReceiver(
+		log.NewNopLogger(),
+		testReceiverConfigAutoResolve(),
+		template.SimpleTemplate(),
+		fakeJira,
+	)
+
+	_, err := receiver.resolveIssue("1", &alertmanager.Data{})
+	require.NoError(t, err)
+	require.Len(t, fakeJira.transitionCalls, 1)
+	require.False(t, fakeJira.transitionCalls[0].withPayload)
+	require.Nil(t, fakeJira.transitionCalls[0].fields)
+}
+
+func TestAutoResolveTransitionIncludesConfiguredFields(t *testing.T) {
+	fakeJira := newTestFakeJira()
+	fakeJira.transitionsByID["5678"] = jira.Transition{ID: "5678", Name: "Resolved"}
+	fakeJira.issuesByKey["1"] = &jira.Issue{
+		ID:  "1",
+		Key: "1",
+		Fields: &jira.IssueFields{
+			Status: &jira.Status{
+				StatusCategory: jira.StatusCategory{Key: "NotDone"},
+			},
+		},
+	}
+
+	receiverConfig := testReceiverConfigAutoResolve()
+	receiverConfig.AutoResolve = &config.AutoResolve{
+		State: "Resolved",
+		Fields: map[string]interface{}{
+			"resolution": map[string]interface{}{
+				"name": "Resolved",
+			},
+		},
+	}
+
+	receiver := NewReceiver(
+		log.NewNopLogger(),
+		receiverConfig,
+		template.SimpleTemplate(),
+		fakeJira,
+	)
+
+	_, err := receiver.resolveIssue("1", &alertmanager.Data{})
+	require.NoError(t, err)
+	require.Len(t, fakeJira.transitionCalls, 1)
+	require.True(t, fakeJira.transitionCalls[0].withPayload)
+	require.Equal(t, "5678", fakeJira.transitionCalls[0].transitionID)
+	require.Equal(t, map[string]interface{}{
+		"resolution": map[string]interface{}{
+			"name": "Resolved",
+		},
+	}, fakeJira.transitionCalls[0].fields)
+	require.Equal(t, "Resolved", fakeJira.issuesByKey["1"].Fields.Resolution.Name)
 }
 
 func testReceiverConfigWithStaticLabels() *config.ReceiverConfig {

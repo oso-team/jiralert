@@ -20,6 +20,7 @@ import (
 
 	"github.com/go-kit/log"
 	"github.com/stretchr/testify/require"
+	"github.com/trivago/tgo/tcontainer"
 	yaml "go.yaml.in/yaml/v3"
 )
 
@@ -478,6 +479,49 @@ func TestAutoResolveConfigDefault(t *testing.T) {
 
 	configErrorTestRunner(t, config, "bad config in defaults section: state cannot be empty")
 
+}
+
+func TestAutoResolveFieldsConfig(t *testing.T) {
+	cfg, err := Load(`
+defaults:
+  api_url: https://jiralert.atlassian.net
+  user: jiralert
+  password: JIRAlert
+  issue_type: Bug
+  summary: '{{ template "jira.summary" . }}'
+  reopen_state: "To Do"
+  reopen_duration: 0h
+receivers:
+  - name: test
+    project: TEST
+    auto_resolve:
+      state: Resolved
+      fields:
+        resolution:
+          name: Resolved
+        customfield_10001:
+          child:
+            value: nested
+          values:
+            - name: one
+template: jiralert.tmpl
+`)
+	require.NoError(t, err)
+
+	fields := cfg.Receivers[0].AutoResolve.Fields
+	require.Equal(t, tcontainer.MarshalMap{
+		"name": "Resolved",
+	}, fields["resolution"])
+	require.Equal(t, tcontainer.MarshalMap{
+		"child": tcontainer.MarshalMap{
+			"value": "nested",
+		},
+		"values": []interface{}{
+			tcontainer.MarshalMap{
+				"name": "one",
+			},
+		},
+	}, fields["customfield_10001"])
 }
 
 func TestStaticLabelsConfigMerge(t *testing.T) {
