@@ -117,7 +117,27 @@ func resolveFilepaths(baseDir string, cfg *Config, logger log.Logger) {
 
 // AutoResolve is the struct used for defining jira resolution state when alert is resolved.
 type AutoResolve struct {
-	State string `yaml:"state" json:"state"`
+	State  string                 `yaml:"state" json:"state"`
+	Fields map[string]interface{} `yaml:"fields" json:"fields"`
+}
+
+// UnmarshalYAML implements the yaml.Unmarshaler interface.
+func (ar *AutoResolve) UnmarshalYAML(unmarshal func(interface{}) error) error {
+	type plain AutoResolve
+	if err := unmarshal((*plain)(ar)); err != nil {
+		return err
+	}
+	// Recursively convert any maps to map[string]interface{}, filtering out all non-string keys, so the json encoder
+	// doesn't blow up when marshaling JIRA transition requests.
+	fieldsWithStringKeys, err := tcontainer.ConvertToMarshalMap(ar.Fields, func(v string) string { return v })
+	if err != nil {
+		return err
+	}
+	ar.Fields = nil
+	if len(fieldsWithStringKeys) > 0 {
+		ar.Fields = fieldsWithStringKeys
+	}
+	return nil
 }
 
 // ReceiverConfig is the configuration for one receiver. It has a unique name and includes API access fields (url and

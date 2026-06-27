@@ -41,6 +41,7 @@ type jiraIssueService interface {
 	UpdateWithOptions(issue *jira.Issue, opts *jira.UpdateQueryOptions) (*jira.Issue, *jira.Response, error)
 	AddComment(issueID string, comment *jira.Comment) (*jira.Comment, *jira.Response, error)
 	DoTransition(ticketID, transitionID string) (*jira.Response, error)
+	DoTransitionWithPayload(ticketID, payload interface{}) (*jira.Response, error)
 }
 
 // Receiver wraps a specific Alertmanager receiver with its configuration and templates, creating/updating/reopening Jira issues based on Alertmanager notifications.
@@ -152,7 +153,7 @@ func (r *Receiver) Notify(data *alertmanager.Data, hashJiraLabel bool, updateSum
 		if len(data.Alerts.Firing()) == 0 {
 			if r.conf.AutoResolve != nil {
 				level.Debug(r.logger).Log("msg", "no firing alert; resolving issue", "key", issue.Key, "label", issueGroupLabel)
-				retry, err := r.resolveIssue(issue.Key)
+				retry, err := r.resolveIssue(issue.Key, data)
 				if err != nil {
 					return retry, err
 				}
@@ -465,11 +466,23 @@ func handleJiraErrResponse(api string, resp *jira.Response, err error, logger lo
 	return false, fmt.Errorf("JIRA request %s failed: %w", api, err)
 }
 
-func (r *Receiver) resolveIssue(issueKey string) (bool, error) {
-	return r.doTransition(issueKey, r.conf.AutoResolve.State)
+func (r *Receiver) resolveIssue(issueKey string, data *alertmanager.Data) (bool, error) {
+	if len(r.conf.AutoResolve.Fields) == 0 {
+		return r.doTransition(issueKey, r.conf.AutoResolve.State)
+	}
+
+	fields, err := deepCopyWithTemplate(r.conf.AutoResolve.Fields, r.tmpl, data)
+	if err != nil {
+		return false, err
+	}
+	return r.doTransitionWithFields(issueKey, r.conf.AutoResolve.State, fields.(map[string]interface{}))
 }
 
 func (r *Receiver) doTransition(issueKey string, transitionState string) (bool, error) {
+	return r.doTransitionWithFields(issueKey, transitionState, nil)
+}
+
+func (r *Receiver) doTransitionWithFields(issueKey string, transitionState string, fields map[string]interface{}) (bool, error) {
 	transitions, resp, err := r.client.GetTransitions(issueKey)
 	if err != nil {
 		return handleJiraErrResponse("Issue.GetTransitions", resp, err, r.logger)
@@ -478,7 +491,17 @@ func (r *Receiver) doTransition(issueKey string, transitionState string) (bool, 
 	for _, t := range transitions {
 		if t.Name == transitionState {
 			level.Debug(r.logger).Log("msg", fmt.Sprintf("transition %s", transitionState), "key", issueKey, "transitionID", t.ID)
-			resp, err = r.client.DoTransition(issueKey, t.ID)
+			if len(fields) == 0 {
+				resp, err = r.client.DoTransition(issueKey, t.ID)
+			} else {
+				payload := map[string]interface{}{
+					"transition": map[string]interface{}{
+						"id": t.ID,
+					},
+					"fields": fields,
+				}
+				resp, err = r.client.DoTransitionWithPayload(issueKey, payload)
+			}
 			if err != nil {
 				return handleJiraErrResponse("Issue.DoTransition", resp, err, r.logger)
 			}
