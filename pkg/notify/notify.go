@@ -16,6 +16,7 @@ package notify
 import (
 	"bytes"
 	"crypto/sha512"
+	"errors"
 	"fmt"
 	"io"
 	"reflect"
@@ -27,6 +28,7 @@ import (
 	"github.com/go-kit/log/level"
 	"github.com/prometheus-community/jiralert/pkg/alertmanager"
 	"github.com/prometheus-community/jiralert/pkg/config"
+	"github.com/prometheus-community/jiralert/pkg/metrics"
 	"github.com/prometheus-community/jiralert/pkg/template"
 	"github.com/trivago/tgo/tcontainer"
 )
@@ -53,6 +55,51 @@ type Receiver struct {
 	tmpl *template.Template
 
 	timeNow func() time.Time
+}
+
+// JiraRequestError identifies a failed Jira operation without exposing request
+// contents through metric labels.
+type JiraRequestError struct {
+	Operation  string
+	StatusCode int
+	Err        error
+}
+
+func (e *JiraRequestError) Error() string { return e.Err.Error() }
+
+func (e *JiraRequestError) Unwrap() error { return e.Err }
+
+// WebhookOutcome returns the bounded outcome label for a failed webhook.
+func WebhookOutcome(err error) string {
+	var jiraErr *JiraRequestError
+	if errors.As(err, &jiraErr) {
+		return jiraOperationOutcome(jiraErr.StatusCode, jiraErr.Err)
+	}
+	return "processing_failure"
+}
+
+func (r *Receiver) observeJiraOperation(operation string, resp *jira.Response, err error) {
+	statusCode := 0
+	if resp != nil {
+		statusCode = resp.StatusCode
+	}
+	metrics.ObserveJiraOperation(r.conf.Name, operation, jiraOperationOutcome(statusCode, err), statusCode)
+}
+
+func jiraOperationOutcome(statusCode int, err error) string {
+	if err == nil {
+		return "success"
+	}
+	switch statusCode {
+	case 401:
+		return "authentication_failure"
+	case 403:
+		return "authorization_failure"
+	case 0:
+		return "transport_failure"
+	default:
+		return "jira_api_failure"
+	}
 }
 
 // NewReceiver creates a Receiver using the provided configuration, template and jiraIssueService.
@@ -337,6 +384,7 @@ func (r *Receiver) search(projects []string, issueLabel string) (*jira.Issue, bo
 
 	level.Debug(r.logger).Log("msg", "search", "query", query, "options", fmt.Sprintf("%+v", options))
 	issues, resp, err := r.client.Search(query, options)
+	r.observeJiraOperation("search", resp, err)
 	if err != nil {
 		retry, err := handleJiraErrResponse("Issue.Search", resp, err, r.logger)
 		return nil, retry, err
@@ -394,6 +442,7 @@ func (r *Receiver) updateSummary(issueKey string, summary string) (bool, error) 
 		},
 	}
 	issue, resp, err := r.client.UpdateWithOptions(issueUpdate, nil)
+	r.observeJiraOperation("update", resp, err)
 	if err != nil {
 		return handleJiraErrResponse("Issue.UpdateWithOptions", resp, err, r.logger)
 	}
@@ -411,6 +460,7 @@ func (r *Receiver) updateDescription(issueKey string, description string) (bool,
 		},
 	}
 	issue, resp, err := r.client.UpdateWithOptions(issueUpdate, nil)
+	r.observeJiraOperation("update", resp, err)
 	if err != nil {
 		return handleJiraErrResponse("Issue.UpdateWithOptions", resp, err, r.logger)
 	}
@@ -426,6 +476,7 @@ func (r *Receiver) addComment(issueKey string, content string) (bool, error) {
 	}
 
 	comment, resp, err := r.client.AddComment(issueKey, commentDetails)
+	r.observeJiraOperation("comment", resp, err)
 	if err != nil {
 		return handleJiraErrResponse("Issue.AddComment", resp, err, r.logger)
 	}
@@ -440,6 +491,7 @@ func (r *Receiver) reopen(issueKey string) (bool, error) {
 func (r *Receiver) create(issue *jira.Issue) (bool, error) {
 	level.Debug(r.logger).Log("msg", "create", "issue", fmt.Sprintf("%+v", *issue.Fields))
 	newIssue, resp, err := r.client.Create(issue)
+	r.observeJiraOperation("create", resp, err)
 	if err != nil {
 		return handleJiraErrResponse("Issue.Create", resp, err, r.logger)
 	}
@@ -461,9 +513,13 @@ func handleJiraErrResponse(api string, resp *jira.Response, err error, logger lo
 		// Sometimes go-jira consumes the body (e.g. in `Search`) and includes it in the error message;
 		// sometimes (e.g. in `Create`) it doesn't. Include both the error and the body, just in case.
 		body, _ := io.ReadAll(resp.Body)
-		return retry, fmt.Errorf("JIRA request %s returned status %s, error %q, body %q", resp.Request.URL, resp.Status, err, body)
+		return retry, &JiraRequestError{
+			Operation:  api,
+			StatusCode: resp.StatusCode,
+			Err:        fmt.Errorf("JIRA request %s returned status %s, error %q, body %q", resp.Request.URL, resp.Status, err, body),
+		}
 	}
-	return false, fmt.Errorf("JIRA request %s failed: %w", api, err)
+	return false, &JiraRequestError{Operation: api, Err: fmt.Errorf("JIRA request %s failed: %w", api, err)}
 }
 
 func (r *Receiver) resolveIssue(issueKey string, data *alertmanager.Data) (bool, error) {
@@ -484,6 +540,7 @@ func (r *Receiver) doTransition(issueKey string, transitionState string) (bool, 
 
 func (r *Receiver) doTransitionWithFields(issueKey string, transitionState string, fields map[string]interface{}) (bool, error) {
 	transitions, resp, err := r.client.GetTransitions(issueKey)
+	r.observeJiraOperation("transition_lookup", resp, err)
 	if err != nil {
 		return handleJiraErrResponse("Issue.GetTransitions", resp, err, r.logger)
 	}
@@ -502,6 +559,7 @@ func (r *Receiver) doTransitionWithFields(issueKey string, transitionState strin
 				}
 				resp, err = r.client.DoTransitionWithPayload(issueKey, payload)
 			}
+			r.observeJiraOperation("transition", resp, err)
 			if err != nil {
 				return handleJiraErrResponse("Issue.DoTransition", resp, err, r.logger)
 			}
@@ -523,6 +581,7 @@ func (r *Receiver) updatePriority(issueKey string, priority string) (bool, error
 		},
 	}
 	issue, resp, err := r.client.UpdateWithOptions(issueUpdate, nil)
+	r.observeJiraOperation("update", resp, err)
 	if err != nil {
 		return handleJiraErrResponse("Issue.UpdateWithOptions", resp, err, r.logger)
 	}

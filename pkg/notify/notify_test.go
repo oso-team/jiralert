@@ -13,6 +13,7 @@
 package notify
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -29,6 +30,41 @@ import (
 	"github.com/prometheus-community/jiralert/pkg/template"
 	"github.com/stretchr/testify/require"
 )
+
+func TestWebhookOutcome(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{
+			name: "authentication failure",
+			err:  &JiraRequestError{Operation: "create", StatusCode: 401, Err: errors.New("unauthorized")},
+			want: "authentication_failure",
+		},
+		{
+			name: "authorization failure",
+			err:  &JiraRequestError{Operation: "update", StatusCode: 403, Err: errors.New("forbidden")},
+			want: "authorization_failure",
+		},
+		{
+			name: "transport failure",
+			err:  &JiraRequestError{Operation: "search", Err: errors.New("timeout")},
+			want: "transport_failure",
+		},
+		{
+			name: "local processing failure",
+			err:  errors.New("template rendering failed"),
+			want: "processing_failure",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, WebhookOutcome(tt.err))
+		})
+	}
+}
 
 func TestToGroupTicketLabel(t *testing.T) {
 	require.Equal(t, `JIRALERT{9897cb21a3d1ba47d2aab501ce9bc60b74bf65e26658f8e34a7fc81705e6b6eadfe6ad8edfe7c68142b3fe10f2c89127bd85e5f3687fe6b9ff1eff4b3f71dd49}`, toGroupTicketLabel(alertmanager.KV{"a": "B", "C": "d"}, true))

@@ -59,6 +59,23 @@ $ curl -H "Content-type: application/json" -X POST \
   http://localhost:9097/alert
 ```
 
+## Metrics
+
+JIRAlert exposes Prometheus metrics on `/metrics`. In addition to the existing
+`jiralert_requests_total`, it exposes these bounded-label counters:
+
+* `jiralert_webhooks_total{receiver, outcome}` records the final outcome of
+  each Alertmanager webhook. Outcomes include `success`, `invalid_payload`,
+  `unknown_receiver`, `configuration_failure`, and the classified Jira failure
+  outcomes below.
+* `jiralert_jira_operations_total{receiver, operation, outcome, status_code}`
+  records each Jira API call. Operations are fixed values such as `search`,
+  `create`, `update`, `comment`, and `transition`; outcomes distinguish
+  authentication, authorization, transport, and Jira API failures.
+
+These metrics intentionally do not include alert labels, ticket identifiers,
+request bodies, or error messages.
+
 ## Configuration
 
 The configuration file is essentially a list of receivers matching 1-to-1 all Alertmanager receivers using JIRAlert; plus defaults (in the form of a partially defined receiver); and a pointer to the template file.
