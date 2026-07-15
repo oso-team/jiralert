@@ -27,6 +27,7 @@ import (
 	"github.com/go-kit/log/level"
 	"github.com/prometheus-community/jiralert/pkg/alertmanager"
 	"github.com/prometheus-community/jiralert/pkg/config"
+	"github.com/prometheus-community/jiralert/pkg/metrics"
 	"github.com/prometheus-community/jiralert/pkg/notify"
 	"github.com/prometheus-community/jiralert/pkg/template"
 
@@ -94,12 +95,14 @@ func main() {
 		// https://godoc.org/github.com/prometheus/alertmanager/template#Data
 		data := alertmanager.Data{}
 		if err := json.NewDecoder(req.Body).Decode(&data); err != nil {
+			metrics.ObserveWebhook(unknownReceiver, "invalid_payload")
 			errorHandler(w, http.StatusBadRequest, err, unknownReceiver, &data, logger)
 			return
 		}
 
 		conf := config.ReceiverByName(data.Receiver)
 		if conf == nil {
+			metrics.ObserveWebhook(unknownReceiver, "unknown_receiver")
 			errorHandler(w, http.StatusNotFound, fmt.Errorf("receiver missing: %s", data.Receiver), unknownReceiver, &data, logger)
 			return
 		}
@@ -122,6 +125,7 @@ func main() {
 		}
 
 		if err != nil {
+			metrics.ObserveWebhook(conf.Name, "configuration_failure")
 			errorHandler(w, http.StatusInternalServerError, err, conf.Name, &data, logger)
 			return
 		}
@@ -135,10 +139,12 @@ func main() {
 				// Inaccurate, just letting Alertmanager know that it should not retry.
 				status = http.StatusBadRequest
 			}
+			metrics.ObserveWebhook(conf.Name, notify.WebhookOutcome(err))
 			errorHandler(w, status, err, conf.Name, &data, logger)
 			return
 		}
 		requestTotal.WithLabelValues(conf.Name, "200").Inc()
+		metrics.ObserveWebhook(conf.Name, "success")
 
 	})
 
